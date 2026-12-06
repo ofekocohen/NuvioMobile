@@ -10,12 +10,13 @@ End-to-end verification run between **NuvioMobile** (`Medium_Phone`, API 36, `10
 5. **Subtitles & Sync Controls**: Adjusted subtitle timing offset (`+500ms`, `+100ms` -> `+600 ms` / `+0.6s`, Reset) and opened the live searchable subtitle picker populated from TV's embedded tracks.
 
 ## Screen Recordings (MP4)
-- **Part 1 — Disconnect, Re-link, Stream Pick & Cast Handoff**
-  - [Mobile Part 1 (e2e_mobile_part1.mp4)](videos/e2e_mobile_part1.mp4)
-  - [TV Part 1 (e2e_tv_part1.mp4)](videos/e2e_tv_part1.mp4)
-- **Part 2 — Subtitle Offset/Picker, Switch Player Engine (MPV), Stream Info HUD & Live Playback Controls**
-  - [Mobile Part 2 (e2e_mobile_part2.mp4)](videos/e2e_mobile_part2.mp4)
-  - [TV Part 2 (e2e_tv_part2.mp4)](videos/e2e_tv_part2.mp4)
+- **Full Synchronized Side-by-Side Demo — Mobile + TV Reacting Live (71s, 2.17 MB)**
+  - [Full Side-by-Side Demo (nuvio_remote_side_by_side_e2e.mp4)](videos/nuvio_remote_side_by_side_e2e.mp4)
+  - Timeline: tap green `TV` pill -> show linked TV & Auto-Cast ON -> open *Inception* on Mobile -> Cast to TV -> scrub seekbar (`39:10`, `1:24:32`) reflected immediately on TV -> adjust Subtitle Timing Offset (`+500ms`, `+1s`, `-500ms`, `Reset`) shifting live Hebrew subtitles on TV.
+  - ![Side-by-Side Live Preview](screenshots/00_side_by_side_sync_preview.png)
+- **Individual Device Captures (MP4)**
+  - **Part 1 — Disconnect, Re-link, Stream Pick & Cast Handoff**: [Mobile](videos/e2e_mobile_part1.mp4) | [TV](videos/e2e_tv_part1.mp4)
+  - **Part 2 — Subtitle Offset/Picker, Switch Player Engine (MPV), Stream Info HUD & Live Playback Controls**: [Mobile](videos/e2e_mobile_part2.mp4) | [TV](videos/e2e_tv_part2.mp4)
 
 ## Screenshots
 
