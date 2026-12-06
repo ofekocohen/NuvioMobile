@@ -140,6 +140,9 @@ import com.nuvio.app.features.party.PartyMedia
 import com.nuvio.app.features.party.PartyRepository
 import com.nuvio.app.features.party.PartyScreen
 import com.nuvio.app.features.party.PartySync
+import com.nuvio.app.features.remote.LocalTvRemoteController
+import com.nuvio.app.features.remote.TvRemoteControlOverlay
+import com.nuvio.app.features.remote.TvRemoteSessionController
 import com.nuvio.app.features.player.ExternalPlayerIntentResult
 import com.nuvio.app.features.player.externalPlaybackSession
 import com.nuvio.app.features.player.infusePlaybackCallbacks
@@ -223,6 +226,7 @@ internal fun MainAppContent(
     appGateController: AppGateController? = null,
     onRootContentReady: ((Boolean) -> Unit)? = null,
     onSwitchProfile: () -> Unit = {},
+    remoteController: TvRemoteSessionController = LocalTvRemoteController.current,
 ) {
         val navBackStack = rememberNavBackStack(navigationSavedStateConfiguration, initialRoute)
         val posterNavigation = remember { PosterNavigationState() }
@@ -671,6 +675,7 @@ internal fun MainAppContent(
         val syncProfileId = activeProfileId?.takeIf {
             authenticatedState != null && !authenticatedState.isAnonymous
         }
+        val remoteUserId = authenticatedState?.userId?.takeIf { !authenticatedState.isAnonymous }
         syncProfileId?.let(SyncManager::pullAllForProfile)
         try {
             AppForegroundMonitor.events().collect { visibility ->
@@ -686,16 +691,26 @@ internal fun MainAppContent(
                         } else {
                             SyncManager.stopPeriodicNuvioSyncPull()
                         }
+                        if (remoteUserId != null && syncProfileId != null) {
+                            remoteController.start(
+                                userId = remoteUserId,
+                                profileId = syncProfileId,
+                            )
+                        } else {
+                            remoteController.stop()
+                        }
                     }
                     AppVisibility.Background -> {
                         // The engine stops unless a session plays; a player in the background keeps it.
                         UsenetRepository.onAppBackgrounded()
                         SyncManager.stopPeriodicNuvioSyncPull()
+                        remoteController.stop()
                     }
                 }
             }
         } finally {
             SyncManager.stopPeriodicNuvioSyncPull()
+            remoteController.stop()
         }
     }
     var resumePromptItem by remember { mutableStateOf<ContinueWatchingItem?>(null) }
@@ -983,10 +998,12 @@ internal fun MainAppContent(
             manualSelection: Boolean,
             startFromBeginning: Boolean,
         ) {
+            val remoteState = remoteController.state.value
+            val routingToTv = remoteState.shouldRoutePlayToTv && remoteState.pairedDevice != null
             val targetResumePositionMs = if (startFromBeginning) 0L else (resumePositionMs ?: 0L)
             val targetResumeProgressFraction = if (startFromBeginning) null else resumeProgressFraction
 
-            if (!manualSelection) {
+            if (!manualSelection && !routingToTv) {
                 val downloadedItem = DownloadsRepository.findPlayableDownload(
                     parentMetaId = parentMetaId,
                     seasonNumber = seasonNumber,
@@ -1054,7 +1071,7 @@ internal fun MainAppContent(
                     pauseDescription = pauseDescription,
                     resumePositionMs = if (startFromBeginning) 0L else resumePositionMs,
                     resumeProgressFraction = targetResumeProgressFraction,
-                    manualSelection = manualSelection,
+                    manualSelection = manualSelection || routingToTv,
                     startFromBeginning = startFromBeginning,
                 ),
             )
@@ -2159,6 +2176,41 @@ internal fun MainAppContent(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .zIndex(15f),
+            )
+
+            TvRemoteControlOverlay(
+                visible = currentRoute !is PlayerRoute,
+                hazeState = posterOverlayHazeState,
+                controller = remoteController,
+                onBrowseSourcesForCurrentTvMedia = { tvState ->
+                    val metaId = tvState.contentId?.takeIf { it.isNotBlank() } ?: return@TvRemoteControlOverlay
+                    val contentType = tvState.contentType?.takeIf { it.isNotBlank() } ?: "movie"
+                    val videoId = tvState.videoId?.takeIf { it.isNotBlank() } ?: metaId
+                    val title = tvState.activeTitle?.takeIf { it.isNotBlank() } ?: "Sources"
+                    remoteController.closeSheet()
+                    launchPlaybackWithDownloadPreference(
+                        type = contentType,
+                        videoId = videoId,
+                        parentMetaId = metaId,
+                        parentMetaType = contentType,
+                        title = title,
+                        logo = null,
+                        poster = tvState.posterUrl,
+                        background = tvState.backdropUrl,
+                        seasonNumber = tvState.season,
+                        episodeNumber = tvState.episode,
+                        episodeTitle = tvState.subtitleTitle,
+                        episodeThumbnail = null,
+                        pauseDescription = null,
+                        resumePositionMs = tvState.positionMs.takeIf { it > 0L },
+                        resumeProgressFraction = null,
+                        manualSelection = true,
+                        startFromBeginning = false,
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(18f),
             )
 
             NuvioToastHost(
