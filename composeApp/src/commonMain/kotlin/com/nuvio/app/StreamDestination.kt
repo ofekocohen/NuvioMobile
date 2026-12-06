@@ -61,6 +61,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import com.nuvio.app.features.party.PartyRepository
 import com.nuvio.app.features.party.matches
 import com.nuvio.app.features.party.partyMediaKey
+import com.nuvio.app.features.remote.DefaultTvRemoteCastRequestMapper
+import com.nuvio.app.features.remote.LocalTvRemoteController
+import com.nuvio.app.features.remote.TvRemoteCastRequestMapper
+import com.nuvio.app.features.remote.TvRemoteSessionController
 import com.nuvio.app.features.streams.LocalSharedStream
 import com.nuvio.app.features.streams.LocalStreamHighlight
 import com.nuvio.app.features.streams.SharedStream
@@ -82,6 +86,8 @@ internal fun StreamDestination(
     openExternalPlayback: suspend (PlayerLaunch) -> Boolean,
     openExternalStreamUrl: (String) -> Boolean,
     onLandscapeLoadingChanged: (Boolean) -> Unit,
+    remoteController: TvRemoteSessionController = LocalTvRemoteController.current,
+    castRequestMapper: TvRemoteCastRequestMapper = DefaultTvRemoteCastRequestMapper,
 ) {
     val onBack = rememberGuardedPopBackStack(navController, route)
     val launch = remember(route.launchId) {
@@ -162,6 +168,39 @@ internal fun StreamDestination(
 
     fun p2pSentinelUrl(infoHash: String, fileIdx: Int?): String =
         "torrent://$infoHash${fileIdx?.let { "?index=$it" }.orEmpty()}"
+
+    fun tryCastPlayerLaunchToTv(playerLaunch: PlayerLaunch): Boolean {
+        val remoteState = remoteController.state.value
+        val pairedTv = remoteState.pairedDevice
+        if (!remoteState.shouldRoutePlayToTv || pairedTv == null) return false
+
+        val castRequest = castRequestMapper.map(
+            playerLaunch = playerLaunch,
+            fallbackContentType = launch.type,
+            fallbackVideoId = effectiveVideoId,
+            startFromBeginning = launch.startFromBeginning,
+            activeProfileId = remoteState.activeProfileId,
+        )
+
+        NuvioToastController.show("Playing \"${playerLaunch.title}\" on ${pairedTv.deviceName}…")
+        remoteController.openSheet()
+        streamRouteScope.launch {
+            remoteController.castMedia(castRequest)
+                .onSuccess { response ->
+                    if (!response.ok) {
+                        NuvioToastController.show(
+                            response.error ?: "Couldn't cast to ${pairedTv.deviceName}",
+                        )
+                    }
+                }
+                .onFailure { error ->
+                    NuvioToastController.show(
+                        "Couldn't cast to ${pairedTv.deviceName}: ${error.message ?: "error"}",
+                    )
+                }
+        }
+        return true
+    }
 
     fun resolveLaunchContentLanguage(fallbackLanguage: String? = null): String? {
         val meta = MetaDetailsRepository.peek(
@@ -257,6 +296,10 @@ internal fun StreamDestination(
             stream = stream,
         )
 
+        if (tryCastPlayerLaunchToTv(playerLaunch)) {
+            return
+        }
+
         autoPlayNavigationStarted = replaceStreamRoute
         val launchId = PlayerLaunchStore.put(playerLaunch)
         StreamsRepository.cancelLoading()
@@ -279,20 +322,23 @@ internal fun StreamDestination(
             if (isAutoPlay) StreamsRepository.skipAutoPlayStream(stream)
             return
         }
-        if (!P2pSettingsRepository.isVisible) {
-            if (isAutoPlay) StreamsRepository.skipAutoPlayStream(stream)
-            return
-        }
-        if (!p2pEnabled) {
-            pendingP2pStreamOpen = PendingP2pStreamOpen(
-                stream = stream,
-                resumePositionMs = resolvedResumePositionMs,
-                resumeProgressFraction = resolvedResumeProgressFraction,
-                forceExternal = forceExternal,
-                forceInternal = forceInternal,
-                isAutoPlay = isAutoPlay,
-            )
-            return
+        val routingToTv = remoteController.state.value.shouldRoutePlayToTv
+        if (!routingToTv) {
+            if (!P2pSettingsRepository.isVisible) {
+                if (isAutoPlay) StreamsRepository.skipAutoPlayStream(stream)
+                return
+            }
+            if (!p2pEnabled) {
+                pendingP2pStreamOpen = PendingP2pStreamOpen(
+                    stream = stream,
+                    resumePositionMs = resolvedResumePositionMs,
+                    resumeProgressFraction = resolvedResumeProgressFraction,
+                    forceExternal = forceExternal,
+                    forceInternal = forceInternal,
+                    isAutoPlay = isAutoPlay,
+                )
+                return
+            }
         }
         openP2pStream(
             stream = stream,
@@ -696,6 +742,10 @@ internal fun StreamDestination(
             stream = stream,
             sourceAutoSelected = true,
         )
+        if (tryCastPlayerLaunchToTv(playerLaunch)) {
+            StreamsRepository.consumeAutoPlay()
+            return@LaunchedEffect
+        }
         if (playerSettings.externalPlayerEnabled && stream.serverTarget == null && stream.behaviorHints.clearKeys == null) {
             openExternalPlayback(playerLaunch)
             StreamsRepository.consumeAutoPlay()
@@ -942,6 +992,10 @@ internal fun StreamDestination(
             sourceFilename = stream.behaviorHints.filename,
             stream = stream,
         )
+
+        if (tryCastPlayerLaunchToTv(playerLaunch)) {
+            return
+        }
 
         // External players cannot be handed ClearKey keys.
         if (!forceInternal && stream.behaviorHints.clearKeys == null && (forceExternal || playerSettings.externalPlayerEnabled)) {
