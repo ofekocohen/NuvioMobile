@@ -258,6 +258,9 @@ internal actual object TvRemoteDiscovery : TvRemoteDiscoverySource {
                 }
             }
         }
+        val accountHash = txt[TvRemoteProtocol.TXT_USER_HASH].orEmpty()
+        val lanRaw = txt[TvRemoteProtocol.TXT_LAN_PAIRING]?.trim()?.lowercase()
+        val lanPairingAllowed = lanRaw == "1" || lanRaw == "true"
         return DiscoveredTvDevice(
             serviceName = serviceName,
             host = host,
@@ -266,10 +269,12 @@ internal actual object TvRemoteDiscovery : TvRemoteDiscoverySource {
                 ?: TvRemoteProtocol.PROTOCOL_VERSION,
             deviceId = txt[TvRemoteProtocol.TXT_DEVICE_ID].orEmpty(),
             deviceName = txt[TvRemoteProtocol.TXT_DEVICE_NAME].orEmpty().ifBlank { serviceName },
-            accountHash = txt[TvRemoteProtocol.TXT_USER_HASH].orEmpty(),
+            accountHash = accountHash,
             profileId = txt[TvRemoteProtocol.TXT_PROFILE_ID]?.toIntOrNull(),
             profileName = txt[TvRemoteProtocol.TXT_PROFILE_NAME].orEmpty(),
             appVersion = txt[TvRemoteProtocol.TXT_APP_VERSION].orEmpty(),
+            isSignedIn = accountHash.isNotBlank(),
+            lanPairingAllowed = lanPairingAllowed,
         )
     }
 

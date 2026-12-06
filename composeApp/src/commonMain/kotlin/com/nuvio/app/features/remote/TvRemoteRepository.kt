@@ -38,7 +38,7 @@ internal object DefaultTvRemoteClientIdentityProvider : TvRemoteClientIdentityPr
 interface TvRemoteSessionController {
     val state: StateFlow<TvRemoteConnectionState>
 
-    fun start(userId: String, profileId: Int)
+    fun start(userId: String? = null, profileId: Int? = null)
     fun stop()
     fun setRoutePlaybackToTv(enabled: Boolean)
     fun openSheet()
@@ -80,10 +80,11 @@ interface TvRemoteSessionController {
 }
 
 internal data class RemoteSessionIdentity(
-    val userId: String,
-    val profileId: Int,
+    val userId: String?,
+    val profileId: Int?,
 ) {
-    val accountHash: String = TvRemoteProtocol.accountHash(userId)
+    val isSignedIn: Boolean get() = !userId.isNullOrBlank()
+    val accountHash: String = userId?.takeIf { it.isNotBlank() }?.let(TvRemoteProtocol::accountHash).orEmpty()
 }
 
 internal class TvRemoteController(
@@ -132,13 +133,13 @@ internal class TvRemoteController(
     private var pairingAttemptJob: Job? = null
     private var suppressedDeviceId: String? = null
 
-    override fun start(userId: String, profileId: Int) {
-        val normalizedUserId = userId.trim()
-        if (normalizedUserId.isBlank()) {
-            stop()
-            return
-        }
-        val nextIdentity = RemoteSessionIdentity(userId = normalizedUserId, profileId = profileId)
+    override fun start(userId: String?, profileId: Int?) {
+        val normalizedUserId = userId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedProfileId = if (normalizedUserId != null) (profileId ?: 1) else null
+        val nextIdentity = RemoteSessionIdentity(
+            userId = normalizedUserId,
+            profileId = normalizedProfileId,
+        )
         if (activeIdentity == nextIdentity && discoveryJob?.isActive == true) {
             return
         }
@@ -149,7 +150,9 @@ internal class TvRemoteController(
         suppressedDeviceId = null
         _state.value = TvRemoteConnectionState(
             isScanning = true,
-            activeProfileId = profileId,
+            activeProfileId = normalizedProfileId,
+            isMobileSignedIn = nextIdentity.isSignedIn,
+            mobileAccountHash = nextIdentity.accountHash,
             routePlaybackToTv = preserveRoutePref,
         )
 
@@ -464,17 +467,31 @@ internal class TvRemoteController(
         val matchedCandidate = currentPaired?.let { paired ->
             devices.firstOrNull { candidate -> matchesPairedCandidate(paired, candidate) }
         }
-        val accountMatches = matchedCandidate != null &&
-            (matchedCandidate.accountHash.isBlank() || matchedCandidate.accountHash.equals(identity.accountHash, ignoreCase = true))
-        val pairedProfileStillCompatible = matchedCandidate != null &&
-            accountMatches &&
-            (
-                matchedCandidate.profileId == null ||
-                    matchedCandidate.profileId == currentPaired.profileId ||
-                    matchedCandidate.profileId == identity.profileId
-                )
+        val pairedStillCompatible = when {
+            currentPaired == null -> true
+            matchedCandidate == null -> false
+            currentPaired.authMode == TvRemoteAuthMode.LAN -> {
+                val lanAllowed = matchedCandidate.lanPairingAllowed ||
+                    (matchedCandidate.accountHash.isBlank() && matchedCandidate.deviceId.isBlank())
+                val sameTvAccount = matchedCandidate.accountHash.equals(currentPaired.tvAccountHash, ignoreCase = true)
+                val sameTvProfile = matchedCandidate.profileId == null ||
+                    matchedCandidate.profileId == currentPaired.profileId
+                lanAllowed && sameTvAccount && sameTvProfile
+            }
+            else -> {
+                val accountMatches = identity.isSignedIn &&
+                    (matchedCandidate.accountHash.isBlank() ||
+                        matchedCandidate.accountHash.equals(identity.accountHash, ignoreCase = true))
+                accountMatches &&
+                    (
+                        matchedCandidate.profileId == null ||
+                            matchedCandidate.profileId == currentPaired.profileId ||
+                            matchedCandidate.profileId == identity.profileId
+                        )
+            }
+        }
 
-        if (currentPaired != null && !pairedProfileStillCompatible) {
+        if (currentPaired != null && !pairedStillCompatible) {
             log.i { "Paired TV lost or switched user/profile: ${currentPaired.deviceName}" }
             clearPairedSessionLockedState(currentPaired.sessionToken)
         } else if (
@@ -497,7 +514,7 @@ internal class TvRemoteController(
 
         _state.update { it.copy(discoveredDevices = devices) }
 
-        if (_state.value.pairedDevice == null && devices.isNotEmpty()) {
+        if (_state.value.pairedDevice == null && devices.isNotEmpty() && identity.isSignedIn) {
             scheduleAutoPair(identity, devices)
         }
     }
@@ -533,17 +550,33 @@ internal class TvRemoteController(
                         }
                         continue
                     }
-                    if (!resolved.accountHash.equals(identity.accountHash, ignoreCase = true)) {
+                    if (resolved.deviceId.isBlank()) continue
+
+                    val sameAccount = identity.isSignedIn &&
+                        resolved.accountHash.isNotBlank() &&
+                        resolved.accountHash.equals(identity.accountHash, ignoreCase = true)
+
+                    val authMode: TvRemoteAuthMode
+                    val targetProfileId: Int
+                    if (sameAccount) {
+                        targetProfileId = resolved.profileId ?: identity.profileId ?: 1
+                        if (!allowCrossProfile && targetProfileId != identity.profileId) continue
+                        authMode = TvRemoteAuthMode.ACCOUNT
+                    } else if (manualRequest && resolved.lanPairingAllowed) {
+                        targetProfileId = resolved.profileId ?: 1
+                        authMode = TvRemoteAuthMode.LAN
+                    } else {
                         if (manualRequest && failureMessage == null) {
-                            failureMessage = "${resolved.deviceName.ifBlank { "TV" }} is signed into a different Nuvio account"
+                            failureMessage = if (!resolved.isSignedIn) {
+                                "${resolved.deviceName.ifBlank { "TV" }} is not signed in and does not allow guest LAN casting"
+                            } else {
+                                "${resolved.deviceName.ifBlank { "TV" }} is signed into a different Nuvio account"
+                            }
                         }
                         continue
                     }
-                    val targetProfileId = resolved.profileId ?: identity.profileId
-                    if (!allowCrossProfile && targetProfileId != identity.profileId) continue
-                    if (resolved.deviceId.isBlank()) continue
 
-                    val pairResult = attemptPair(identity, resolved, targetProfileId)
+                    val pairResult = attemptPair(identity, resolved, targetProfileId, authMode)
                     val paired = pairResult.getOrNull()
                     if (paired != null) {
                         if (manualRequest) {
@@ -553,10 +586,12 @@ internal class TvRemoteController(
                         return@withLock
                     } else if (manualRequest && failureMessage == null) {
                         val errCode = (pairResult.exceptionOrNull() as? TvRemoteHttpException)?.errorCode
-                        failureMessage = if (errCode == TvRemoteProtocol.ERROR_UNSUPPORTED_PROTOCOL) {
-                            "Update Nuvio Mobile and ${resolved.deviceName.ifBlank { "TV" }} to compatible versions"
-                        } else {
-                            "Failed to link with ${resolved.deviceName.ifBlank { "TV" }}"
+                        failureMessage = when (errCode) {
+                            TvRemoteProtocol.ERROR_UNSUPPORTED_PROTOCOL ->
+                                "Update Nuvio Mobile and ${resolved.deviceName.ifBlank { "TV" }} to compatible versions"
+                            TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED ->
+                                "${resolved.deviceName.ifBlank { "TV" }} has guest LAN casting disabled"
+                            else -> "Failed to link with ${resolved.deviceName.ifBlank { "TV" }}"
                         }
                     }
                 }
@@ -574,7 +609,10 @@ internal class TvRemoteController(
     }
 
     private suspend fun enrichCandidateIfNeeded(candidate: DiscoveredTvDevice): DiscoveredTvDevice? {
-        if (candidate.deviceId.isNotBlank() && candidate.accountHash.isNotBlank() && candidate.profileId != null) {
+        if (candidate.deviceId.isNotBlank() &&
+            (candidate.accountHash.isNotBlank() || candidate.lanPairingAllowed) &&
+            candidate.profileId != null
+        ) {
             return candidate
         }
         val info = transport.fetchInfo(candidate.host, candidate.port).getOrNull() ?: return null
@@ -586,24 +624,33 @@ internal class TvRemoteController(
             profileId = info.profileId,
             profileName = info.profileName,
             appVersion = info.appVersion,
+            isSignedIn = info.isSignedIn,
+            lanPairingAllowed = info.lanPairingAllowed,
         )
     }
 
     private suspend fun attemptPair(
         identity: RemoteSessionIdentity,
         candidate: DiscoveredTvDevice,
-        targetProfileId: Int = identity.profileId,
+        targetProfileId: Int = identity.profileId ?: 1,
+        authMode: TvRemoteAuthMode = TvRemoteAuthMode.ACCOUNT,
     ): Result<PairedTvDevice> {
         val clientId = identityProvider.currentClientId()
         val metadata = identityProvider.currentClientMetadata()
-        val nonce = nonceGenerator()
-        val proof = TvRemoteProtocol.pairingProof(
-            userId = identity.userId,
-            profileId = targetProfileId,
-            tvDeviceId = candidate.deviceId,
-            clientId = clientId,
-            nonce = nonce,
-        )
+        val nonce = if (authMode == TvRemoteAuthMode.ACCOUNT) nonceGenerator() else ""
+        val proof = if (authMode == TvRemoteAuthMode.ACCOUNT) {
+            val signedInUserId = identity.userId
+                ?: return Result.failure(IllegalStateException("account_required"))
+            TvRemoteProtocol.pairingProof(
+                userId = signedInUserId,
+                profileId = targetProfileId,
+                tvDeviceId = candidate.deviceId,
+                clientId = clientId,
+                nonce = nonce,
+            )
+        } else {
+            ""
+        }
 
         val started = TimeSource.Monotonic.markNow()
         val responseResult = transport.pair(
@@ -617,10 +664,11 @@ internal class TvRemoteController(
                 profileId = targetProfileId,
                 nonce = nonce,
                 proof = proof,
+                authMode = authMode,
             ),
         )
         val response = responseResult.getOrElse { error ->
-            log.d { "Auto-pair skipped/failed for ${candidate.deviceName}: ${error.message}" }
+            log.d { "Pair skipped/failed for ${candidate.deviceName}: ${error.message}" }
             return Result.failure(error)
         }
         val rttMs = started.elapsedNow().inWholeMilliseconds
@@ -628,6 +676,9 @@ internal class TvRemoteController(
         val token = response.sessionToken?.takeIf { response.ok && it.isNotBlank() }
             ?: return Result.failure(IllegalStateException(response.error ?: "invalid_pair_response"))
         val tv = response.tv
+        val resolvedMode = if (response.authMode == TvRemoteAuthMode.UNKNOWN) authMode else response.authMode
+        val resolvedAccountHash = tv?.accountHash ?: candidate.accountHash
+        val resolvedSignedIn = tv?.isSignedIn ?: (candidate.isSignedIn || resolvedAccountHash.isNotBlank())
         return Result.success(
             PairedTvDevice(
                 serviceName = candidate.serviceName,
@@ -635,12 +686,15 @@ internal class TvRemoteController(
                 deviceName = tv?.deviceName?.ifBlank { candidate.deviceName } ?: candidate.deviceName,
                 host = candidate.host,
                 port = candidate.port,
-                profileId = tv?.profileId ?: identity.profileId,
+                profileId = tv?.profileId ?: targetProfileId,
                 profileName = tv?.profileName ?: candidate.profileName,
                 appVersion = tv?.appVersion ?: candidate.appVersion,
                 sessionToken = token,
                 state = response.state ?: TvRemotePlaybackState(),
                 lastRttMs = rttMs,
+                authMode = resolvedMode,
+                tvIsSignedIn = resolvedSignedIn,
+                tvAccountHash = resolvedAccountHash,
             ),
         )
     }
@@ -731,7 +785,7 @@ internal class TvRemoteController(
         if (status == 401 || status == 403) {
             clearPairedSessionLockedState(sessionToken)
             val identity = activeIdentity
-            if (identity != null) {
+            if (identity != null && identity.isSignedIn) {
                 scheduleAutoPair(identity, _state.value.discoveredDevices)
             }
         }
@@ -809,7 +863,7 @@ object TvRemoteRepository : TvRemoteSessionController {
     override val state: StateFlow<TvRemoteConnectionState>
         get() = activeController.state
 
-    override fun start(userId: String, profileId: Int) = activeController.start(userId, profileId)
+    override fun start(userId: String?, profileId: Int?) = activeController.start(userId, profileId)
 
     override fun stop() = activeController.stop()
 

@@ -31,6 +31,7 @@ object TvRemoteProtocol {
     const val TXT_PROFILE_ID = "p"
     const val TXT_PROFILE_NAME = "pn"
     const val TXT_APP_VERSION = "ver"
+    const val TXT_LAN_PAIRING = "lan"
 
     const val SUBTITLE_OFFSET_MIN_MS = -180_000
     const val SUBTITLE_OFFSET_MAX_MS = 180_000
@@ -46,6 +47,9 @@ object TvRemoteProtocol {
     const val ERROR_UNSUPPORTED_PROTOCOL = "unsupported_protocol"
     const val ERROR_MISSING_COMMAND_TYPE = "missing_command_type"
     const val ERROR_NO_ACTIVE_PLAYER = "no_active_player"
+    const val ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT = "profile_switch_requires_account"
+    const val ERROR_LAN_PAIRING_DISABLED = "lan_pairing_disabled"
+    const val LINK_TV_URL = "https://nuvio.tv/link"
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -256,6 +260,31 @@ object TvRemoteChapterSkipDirectionSerializer :
         wireValueOf = { it.wireValue },
         fromWireValue = TvRemoteChapterSkipDirection::fromWireValue,
     )
+
+@Serializable(with = TvRemoteAuthModeSerializer::class)
+enum class TvRemoteAuthMode(val wireValue: String) {
+    @SerialName("account")
+    ACCOUNT("account"),
+
+    @SerialName("lan")
+    LAN("lan"),
+
+    @SerialName("unknown")
+    UNKNOWN("unknown");
+
+    companion object {
+        fun fromWireValue(value: String): TvRemoteAuthMode {
+            val normalized = value.trim().lowercase()
+            return entries.firstOrNull { it.wireValue == normalized } ?: UNKNOWN
+        }
+    }
+}
+
+object TvRemoteAuthModeSerializer : FallbackEnumSerializer<TvRemoteAuthMode>(
+    serialName = "TvRemoteAuthMode",
+    wireValueOf = { it.wireValue },
+    fromWireValue = TvRemoteAuthMode::fromWireValue,
+)
 
 private class UnknownTvRemoteCommandDeserializer(
     private val rawType: String,
@@ -470,6 +499,8 @@ data class DiscoveredTvDevice(
     val profileId: Int? = null,
     val profileName: String = "",
     val appVersion: String = "",
+    val isSignedIn: Boolean = accountHash.isNotBlank(),
+    val lanPairingAllowed: Boolean = false,
 )
 
 data class PairedTvDevice(
@@ -484,6 +515,9 @@ data class PairedTvDevice(
     val sessionToken: String,
     val state: TvRemotePlaybackState,
     val lastRttMs: Long? = null,
+    val authMode: TvRemoteAuthMode = TvRemoteAuthMode.ACCOUNT,
+    val tvIsSignedIn: Boolean = true,
+    val tvAccountHash: String = "",
 )
 
 data class TvRemoteConnectionState(
@@ -491,6 +525,8 @@ data class TvRemoteConnectionState(
     val discoveredDevices: List<DiscoveredTvDevice> = emptyList(),
     val pairedDevice: PairedTvDevice? = null,
     val activeProfileId: Int? = null,
+    val isMobileSignedIn: Boolean = false,
+    val mobileAccountHash: String = "",
     val routePlaybackToTv: Boolean = true,
     val isSheetOpen: Boolean = false,
     val isSendingCommand: Boolean = false,
@@ -582,9 +618,11 @@ data class TvRemoteDeviceInfo(
     val deviceId: String,
     val deviceName: String,
     val appVersion: String = "",
-    val accountHash: String,
-    val profileId: Int,
+    val accountHash: String = "",
+    val profileId: Int = 1,
     val profileName: String = "",
+    val isSignedIn: Boolean = true,
+    val lanPairingAllowed: Boolean = false,
 )
 
 @Serializable
@@ -639,9 +677,10 @@ data class TvRemotePairRequest(
     val clientId: String,
     val clientName: String = "Nuvio Mobile",
     val platform: String = "unknown",
-    val profileId: Int,
-    val nonce: String,
-    val proof: String,
+    val profileId: Int = 1,
+    val nonce: String = "",
+    val proof: String = "",
+    val authMode: TvRemoteAuthMode = TvRemoteAuthMode.ACCOUNT,
 )
 
 @Serializable
@@ -649,6 +688,7 @@ data class TvRemotePairResponse(
     val ok: Boolean,
     val error: String? = null,
     val sessionToken: String? = null,
+    val authMode: TvRemoteAuthMode = TvRemoteAuthMode.ACCOUNT,
     val tv: TvRemoteDeviceInfo? = null,
     val state: TvRemotePlaybackState? = null,
 )
