@@ -560,6 +560,117 @@ class TvRemoteAndroidE2eTest {
         }
     }
 
+    @Test
+    fun guestTvOpenLanCastingShowsGuestNoticeAndLinkTvShortcutOverLiveHttp() {
+        val guestTv = InProcessMockTvBackend(
+            deviceId = "nuvio-tv-guest-01",
+            serviceName = "NuvioTV-guest1",
+            deviceName = "Guest Lounge TV",
+            initialUserId = null,
+            initialProfileId = 1,
+            initialProfileName = "",
+            lanPairingAllowed = true,
+        )
+        try {
+            val discovered = MutableStateFlow<List<DiscoveredTvDevice>>(emptyList())
+            val controller = TvRemoteController(
+                discoveryFlowProvider = { discovered },
+                transport = HttpTvRemoteTransport,
+                clientIdProvider = { "nuvio-mobile-guest-e2e" },
+                clientMetadataProvider = { DeviceClientMetadata("Pixel 9", "android") },
+            )
+            var linkTvClicked = false
+
+            compose.setContent {
+                MaterialTheme {
+                    val state by controller.state.collectAsState()
+                    TvRemoteControlOverlayContent(
+                        visible = true,
+                        connectionState = state,
+                        onOpenSheet = { controller.openSheet() },
+                        onCloseSheet = { controller.closeSheet() },
+                        onToggleRouteToTv = { controller.setRoutePlaybackToTv(it) },
+                        onPlayPause = { controller.togglePlayPause() },
+                        onSeekTo = { controller.seekTo(it) },
+                        onSeekBy = { controller.seekBy(it) },
+                        onDisableSubtitles = { controller.disableSubtitles() },
+                        onSelectSubtitle = { controller.selectSubtitle(it) },
+                        onAdjustSubtitleOffset = { controller.adjustSubtitleOffset(it) },
+                        onSetSubtitleOffset = { controller.setSubtitleOffset(it) },
+                        onResetSubtitleOffset = { controller.resetSubtitleOffset() },
+                        onRefreshState = { controller.refreshState() },
+                        onDisconnect = { controller.disconnect() },
+                        onReconnect = { controller.reconnectNow() },
+                        onConnectDevice = { controller.connectToDevice(it) },
+                        onOpenLinkTvUrl = { linkTvClicked = true },
+                    )
+                }
+            }
+
+            // Mobile is signed in, TV is NOT signed in (guest LAN mode)
+            controller.start(userId = "user-e2e-ofek", profileId = 1)
+            discovered.value = listOf(
+                DiscoveredTvDevice(
+                    serviceName = guestTv.serviceName,
+                    host = "127.0.0.1",
+                    port = guestTv.port,
+                    deviceId = guestTv.deviceId,
+                    deviceName = "Guest Lounge TV",
+                    accountHash = "",
+                    profileId = 1,
+                    profileName = "",
+                    isSignedIn = false,
+                    lanPairingAllowed = true,
+                ),
+            )
+
+            // Floating TV pill appears (unpaired, no silent auto-pair for guest TV)
+            compose.waitUntil(timeoutMillis = 5_000L) {
+                compose.onAllNodesWithContentDescription("Nuvio TV Remote").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertFalse(controller.state.value.isConnected)
+            compose.onNodeWithContentDescription("Nuvio TV Remote").performClick()
+
+            // Unlinked screen shows guest cast status and Link button
+            compose.waitUntil(timeoutMillis = 5_000L) {
+                compose.onAllNodesWithText("Not signed in · Guest cast").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Link").performClick()
+
+            // Connected in LAN mode with Guest TV header + watch progress sync notice + Sign in TV shortcut
+            waitUntil(timeoutMs = 5_000L) { controller.state.value.isConnected }
+            assertEquals(TvRemoteAuthMode.LAN, controller.state.value.pairedDevice?.authMode)
+            assertFalse(controller.state.value.pairedDevice?.tvIsSignedIn ?: true)
+
+            compose.waitUntil(timeoutMillis = 5_000L) {
+                compose.onAllNodesWithText("Sign in TV").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Guest TV").assertIsDisplayed()
+            compose.onNodeWithText("TV is not signed in — watch progress won't sync.").assertIsDisplayed()
+            compose.onNodeWithText("Sign in TV").performClick()
+            assertTrue(linkTvClicked)
+
+            // Direct stream cast works against the signed-out guest TV
+            runBlocking {
+                val castResult = controller.castMedia(
+                    TvRemoteCastRequest(
+                        contentId = "tt0133093",
+                        contentType = "movie",
+                        videoId = "tt0133093",
+                        title = "The Matrix",
+                        streamUrl = "https://cdn.example/matrix.mkv",
+                    ),
+                )
+                assertTrue(castResult.isSuccess && castResult.getOrThrow().ok)
+            }
+            assertTrue(guestTv.recordedCommands().any { it.contains(":cast:The Matrix") })
+
+            controller.stop()
+        } finally {
+            guestTv.close()
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, condition: () -> Boolean) {
         runBlocking {
             val deadline = System.currentTimeMillis() + timeoutMs
@@ -661,11 +772,15 @@ class TvRemoteAndroidE2eTest {
         override val deviceId: String = "nuvio-tv-e2e123456",
         override val serviceName: String = "NuvioTV-123456",
         private val deviceName: String = "Living Room Shield TV",
+        initialUserId: String? = "user-e2e-ofek",
+        initialProfileId: Int = 2,
+        initialProfileName: String = "Ofek",
+        private val lanPairingAllowed: Boolean = true,
     ) : TestTvBackend {
 
-        private data class Identity(val userId: String, val profileId: Int, val profileName: String)
+        private data class Identity(val userId: String?, val profileId: Int, val profileName: String)
 
-        private val identityRef = AtomicReference(Identity("user-e2e-ofek", 2, "Ofek"))
+        private val identityRef = AtomicReference(Identity(initialUserId, initialProfileId, initialProfileName))
         private val stateRef = AtomicReference(TvRemotePlaybackState(isPlaying = false, screen = TvRemoteScreen.HOME))
         private val tokenRef = AtomicReference<String?>(null)
         private val tokenCounter = AtomicInteger(0)
@@ -681,13 +796,17 @@ class TvRemoteAndroidE2eTest {
             dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val id = identityRef.get()
+                    val accountHash = id.userId?.takeIf { it.isNotBlank() }?.let(TvRemoteProtocol::accountHash).orEmpty()
+                    val isSignedIn = !id.userId.isNullOrBlank()
                     val info = TvRemoteDeviceInfo(
                         deviceId = deviceId,
                         deviceName = deviceName,
                         appVersion = "1.0.0-e2e",
-                        accountHash = TvRemoteProtocol.accountHash(id.userId),
+                        accountHash = accountHash,
                         profileId = id.profileId,
                         profileName = id.profileName,
+                        isSignedIn = isSignedIn,
+                        lanPairingAllowed = lanPairingAllowed,
                     )
                     return when (request.target) {
                         "/remote/info" -> okJson(TvRemoteProtocol.json.encodeToString(info))
@@ -695,16 +814,32 @@ class TvRemoteAndroidE2eTest {
                             val req = TvRemoteProtocol.json.decodeFromString<TvRemotePairRequest>(
                                 request.body?.utf8().orEmpty(),
                             )
-                            if (req.profileId != id.profileId) {
-                                return jsonResponse(403, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = "profile_mismatch")))
-                            }
-                            val expected = TvRemoteProtocol.pairingProof(id.userId, id.profileId, deviceId, req.clientId, req.nonce)
-                            if (req.proof != expected) {
-                                return jsonResponse(403, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = "identity_mismatch")))
+                            val authMode = when (req.authMode) {
+                                TvRemoteAuthMode.ACCOUNT -> {
+                                    val signedInUserId = id.userId?.takeIf { it.isNotBlank() }
+                                        ?: return jsonResponse(403, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = "tv_not_signed_in")))
+                                    if (req.profileId != id.profileId) {
+                                        return jsonResponse(403, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = "profile_mismatch")))
+                                    }
+                                    val expected = TvRemoteProtocol.pairingProof(signedInUserId, id.profileId, deviceId, req.clientId, req.nonce)
+                                    if (req.proof != expected) {
+                                        return jsonResponse(403, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = "identity_mismatch")))
+                                    }
+                                    TvRemoteAuthMode.ACCOUNT
+                                }
+                                TvRemoteAuthMode.LAN -> {
+                                    if (!lanPairingAllowed) {
+                                        return jsonResponse(403, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED)))
+                                    }
+                                    TvRemoteAuthMode.LAN
+                                }
+                                TvRemoteAuthMode.UNKNOWN -> {
+                                    return jsonResponse(400, TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = false, error = "unsupported_auth_mode")))
+                                }
                             }
                             val token = "tok-${tokenCounter.incrementAndGet()}"
                             tokenRef.set(token)
-                            okJson(TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = true, sessionToken = token, tv = info, state = stateRef.get())))
+                            okJson(TvRemoteProtocol.json.encodeToString(TvRemotePairResponse(ok = true, sessionToken = token, authMode = authMode, tv = info, state = stateRef.get())))
                         }
                         "/remote/state" -> {
                             val token = request.headers[TvRemoteProtocol.TOKEN_HEADER]

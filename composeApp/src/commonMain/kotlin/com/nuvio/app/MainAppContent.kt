@@ -139,6 +139,7 @@ import com.nuvio.app.features.party.PartyScreen
 import com.nuvio.app.features.party.PartySync
 import com.nuvio.app.features.remote.LocalTvRemoteController
 import com.nuvio.app.features.remote.TvRemoteControlOverlay
+import com.nuvio.app.features.remote.TvRemoteProtocol
 import com.nuvio.app.features.remote.TvRemoteSessionController
 import com.nuvio.app.features.player.ExternalPlayerIntentResult
 import com.nuvio.app.features.player.externalPlaybackSession
@@ -678,14 +679,15 @@ internal fun MainAppContent(
                         } else {
                             SyncManager.stopPeriodicNuvioSyncPull()
                         }
-                        if (remoteUserId != null && syncProfileId != null) {
-                            remoteController.start(
-                                userId = remoteUserId,
-                                profileId = syncProfileId,
-                            )
+                        val remoteProfileId = if (remoteUserId != null) {
+                            syncProfileId ?: ProfileRepository.activeProfileId
                         } else {
-                            remoteController.stop()
+                            null
                         }
+                        remoteController.start(
+                            userId = remoteUserId,
+                            profileId = remoteProfileId,
+                        )
                     }
                     AppVisibility.Background -> {
                         // The engine stops unless a session plays; a player in the background keeps it.
@@ -2159,6 +2161,9 @@ internal fun MainAppContent(
                 visible = currentRoute !is PlayerRoute,
                 hazeState = posterOverlayHazeState,
                 controller = remoteController,
+                onOpenLinkTvUrl = {
+                    runCatching { uriHandler.openUri(TvRemoteProtocol.LINK_TV_URL) }
+                },
                 onBrowseSourcesForCurrentTvMedia = { tvState ->
                     val metaId = tvState.contentId?.takeIf { it.isNotBlank() } ?: return@TvRemoteControlOverlay
                     val contentType = tvState.contentType?.takeIf { it.isNotBlank() } ?: "movie"

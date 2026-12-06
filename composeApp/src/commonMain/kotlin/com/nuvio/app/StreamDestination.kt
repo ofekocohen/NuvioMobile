@@ -63,8 +63,10 @@ import com.nuvio.app.features.party.matches
 import com.nuvio.app.features.party.partyMediaKey
 import com.nuvio.app.features.remote.DefaultTvRemoteCastRequestMapper
 import com.nuvio.app.features.remote.LocalTvRemoteController
+import com.nuvio.app.features.remote.TvRemoteAuthMode
 import com.nuvio.app.features.remote.TvRemoteCastRequestMapper
 import com.nuvio.app.features.remote.TvRemoteSessionController
+import com.nuvio.app.features.remote.friendlyRemoteError
 import com.nuvio.app.features.streams.LocalSharedStream
 import com.nuvio.app.features.streams.LocalStreamHighlight
 import com.nuvio.app.features.streams.SharedStream
@@ -179,7 +181,7 @@ internal fun StreamDestination(
             fallbackContentType = launch.type,
             fallbackVideoId = effectiveVideoId,
             startFromBeginning = launch.startFromBeginning,
-            activeProfileId = remoteState.activeProfileId,
+            activeProfileId = if (pairedTv.authMode == TvRemoteAuthMode.ACCOUNT) remoteState.activeProfileId else null,
         )
 
         NuvioToastController.show("Playing \"${playerLaunch.title}\" on ${pairedTv.deviceName}…")
@@ -189,7 +191,7 @@ internal fun StreamDestination(
                 .onSuccess { response ->
                     if (!response.ok) {
                         NuvioToastController.show(
-                            response.error ?: "Couldn't cast to ${pairedTv.deviceName}",
+                            friendlyRemoteError(response.error),
                         )
                     }
                 }

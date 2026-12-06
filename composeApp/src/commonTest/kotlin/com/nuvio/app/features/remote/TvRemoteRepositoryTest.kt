@@ -402,8 +402,13 @@ class TvRemoteRepositoryTest {
         assertFalse(controller.state.value.routePlaybackToTv)
         assertEquals(1, node.unpairCount)
 
-        // Blank userId stops cleanly
+        // Blank userId switches to guest LAN discovery mode without signing in, and stop() halts scanning
         controller.start(userId = "   ", profileId = 5)
+        runCurrent()
+        assertTrue(controller.state.value.isScanning)
+        assertFalse(controller.state.value.isMobileSignedIn)
+        assertNull(controller.state.value.activeProfileId)
+        controller.stop()
         runCurrent()
         assertFalse(controller.state.value.isScanning)
     }
@@ -708,6 +713,135 @@ class TvRemoteRepositoryTest {
         assertEquals(TvRemoteNightMode.UNKNOWN, cmdResp.state?.nightMode)
     }
 
+    @Test
+    fun openLanCastingSupportsLoggedOutMobileGuestTvCrossAccountAndAccountUpgrade() = runTest {
+        val discoveryFlow = MutableStateFlow<List<DiscoveredTvDevice>>(emptyList())
+        val guestTvNode = FakeTvNode(
+            deviceId = "tv-guest",
+            deviceName = "Guest Living Room TV",
+            userId = null,
+            profileId = 1,
+            profileName = "",
+            lanPairingAllowed = true,
+        )
+        val signedInTvNode = FakeTvNode(
+            deviceId = "tv-owner",
+            deviceName = "Owner Bedroom TV",
+            userId = "user-owner",
+            profileId = 2,
+            profileName = "Owner",
+            lanPairingAllowed = true,
+        )
+        val legacyStrictTvNode = FakeTvNode(
+            deviceId = "tv-legacy",
+            deviceName = "Legacy TV",
+            userId = "user-someone-else",
+            profileId = 1,
+            profileName = "Other",
+            lanPairingAllowed = false,
+        )
+        val transport = MultiTvFakeTransport(
+            mapOf(
+                "192.168.1.50" to guestTvNode,
+                "192.168.1.51" to signedInTvNode,
+                "192.168.1.52" to legacyStrictTvNode,
+            ),
+        )
+        val guestDiscovered = DiscoveredTvDevice(
+            serviceName = "NuvioTV-guest",
+            host = "192.168.1.50",
+            port = 41820,
+            deviceId = "tv-guest",
+            deviceName = "Guest Living Room TV",
+            accountHash = "",
+            profileId = 1,
+            profileName = "",
+            isSignedIn = false,
+            lanPairingAllowed = true,
+        )
+        val signedInDiscovered = discovered(
+            serviceName = "NuvioTV-owner",
+            host = "192.168.1.51",
+            deviceId = "tv-owner",
+            deviceName = "Owner Bedroom TV",
+            userId = "user-owner",
+            profileId = 2,
+            profileName = "Owner",
+        ).copy(lanPairingAllowed = true)
+        val legacyDiscovered = discovered(
+            serviceName = "NuvioTV-legacy",
+            host = "192.168.1.52",
+            deviceId = "tv-legacy",
+            deviceName = "Legacy TV",
+            userId = "user-someone-else",
+            profileId = 1,
+            profileName = "Other",
+        ).copy(lanPairingAllowed = false)
+
+        val controller = createController(discoveryFlow, transport)
+
+        // 1. Logged-out Mobile discovers TVs without silently auto-pairing, then manually links via LAN mode
+        controller.start(userId = null, profileId = null)
+        discoveryFlow.value = listOf(signedInDiscovered, guestDiscovered)
+        runCurrent()
+        assertNull(controller.state.value.pairedDevice)
+        assertFalse(controller.state.value.isMobileSignedIn)
+        assertEquals(2, controller.state.value.discoveredDevices.size)
+
+        controller.connectToDevice(signedInDiscovered)
+        runCurrent()
+        val guestPairedToSignedIn = controller.state.value.pairedDevice
+        assertNotNull(guestPairedToSignedIn)
+        assertEquals("tv-owner", guestPairedToSignedIn.deviceId)
+        assertEquals(TvRemoteAuthMode.LAN, guestPairedToSignedIn.authMode)
+        assertTrue(guestPairedToSignedIn.tvIsSignedIn)
+        assertTrue(controller.togglePlayPause().getOrThrow().ok)
+
+        // 2. Logged-in Mobile (with no profile -> defaults to profile 1) discovers guest TV without auto-pairing
+        controller.start(userId = "user-mobile", profileId = null)
+        assertEquals(1, controller.state.value.activeProfileId)
+        assertTrue(controller.state.value.isMobileSignedIn)
+        discoveryFlow.value = listOf(guestDiscovered, legacyDiscovered)
+        runCurrent()
+        assertNull(controller.state.value.pairedDevice)
+
+        // Manual link to guest TV succeeds in LAN mode with tvIsSignedIn = false
+        controller.connectToDevice(guestDiscovered)
+        runCurrent()
+        val mobilePairedToGuest = controller.state.value.pairedDevice
+        assertNotNull(mobilePairedToGuest)
+        assertEquals(TvRemoteAuthMode.LAN, mobilePairedToGuest.authMode)
+        assertFalse(mobilePairedToGuest.tvIsSignedIn)
+
+        // When guest TV later signs into the SAME account on profile 1, Mobile upgrades automatically to ACCOUNT mode
+        guestTvNode.userId = "user-mobile"
+        guestTvNode.profileName = "Ofek"
+        discoveryFlow.value = listOf(
+            guestDiscovered.copy(
+                accountHash = TvRemoteProtocol.accountHash("user-mobile"),
+                profileName = "Ofek",
+                isSignedIn = true,
+            ),
+        )
+        runCurrent()
+        val upgraded = controller.state.value.pairedDevice
+        assertNotNull(upgraded)
+        assertEquals(TvRemoteAuthMode.ACCOUNT, upgraded.authMode)
+        assertTrue(upgraded.tvIsSignedIn)
+
+        // 3. Legacy TV with lanPairingAllowed = false on a different account rejects manual link with clear error
+        controller.disconnect()
+        runCurrent()
+        discoveryFlow.value = listOf(legacyDiscovered)
+        runCurrent()
+        controller.connectToDevice(legacyDiscovered)
+        runCurrent()
+        assertNull(controller.state.value.pairedDevice)
+        assertTrue(controller.state.value.lastError?.contains("different Nuvio account") == true)
+
+        controller.stop()
+    }
+
     // --- Test Fixtures ---
 
     private fun TestScope.createController(
@@ -755,13 +889,14 @@ class TvRemoteRepositoryTest {
     private class FakeTvNode(
         val deviceId: String,
         val deviceName: String,
-        val userId: String,
+        var userId: String?,
         var profileId: Int,
         var profileName: String = "",
         var unreachable: Boolean = false,
         val protocolVersion: Int = TvRemoteProtocol.PROTOCOL_VERSION,
         val appVersion: String = "1.0.0",
         val rejectUnsupportedCommands: Set<String> = emptySet(),
+        var lanPairingAllowed: Boolean = false,
     ) {
         var infoRequests = 0
         var pairAttempts = 0
@@ -772,6 +907,8 @@ class TvRemoteRepositoryTest {
         var nextCommandError: String? = null
         var issuedToken: String? = null
         val recordedCommands = mutableListOf<TvRemoteCommandRequest>()
+        val accountHash: String get() = userId?.takeIf { it.isNotBlank() }?.let(TvRemoteProtocol::accountHash).orEmpty()
+        val isSignedIn: Boolean get() = !userId.isNullOrBlank()
     }
 
     private class MultiTvFakeTransport(
@@ -790,9 +927,11 @@ class TvRemoteRepositoryTest {
                     deviceId = tv.deviceId,
                     deviceName = tv.deviceName,
                     appVersion = tv.appVersion,
-                    accountHash = TvRemoteProtocol.accountHash(tv.userId),
+                    accountHash = tv.accountHash,
                     profileId = tv.profileId,
                     profileName = tv.profileName,
+                    isSignedIn = tv.isSignedIn,
+                    lanPairingAllowed = tv.lanPairingAllowed,
                 ),
             )
         }
@@ -808,18 +947,34 @@ class TvRemoteRepositoryTest {
             if (request.protocolVersion != tv.protocolVersion) {
                 return Result.failure(TvRemoteHttpException(400, TvRemoteProtocol.ERROR_UNSUPPORTED_PROTOCOL))
             }
-            val expectedProof = TvRemoteProtocol.pairingProof(
-                userId = tv.userId,
-                profileId = tv.profileId,
-                tvDeviceId = tv.deviceId,
-                clientId = request.clientId,
-                nonce = request.nonce,
-            )
-            if (request.profileId != tv.profileId) {
-                return Result.failure(TvRemoteHttpException(403, "profile_mismatch"))
-            }
-            if (request.proof != expectedProof) {
-                return Result.failure(TvRemoteHttpException(403, "identity_mismatch"))
+            val resolvedAuthMode = when (request.authMode) {
+                TvRemoteAuthMode.ACCOUNT -> {
+                    val signedInUserId = tv.userId?.takeIf { it.isNotBlank() }
+                        ?: return Result.failure(TvRemoteHttpException(403, "tv_not_signed_in"))
+                    if (request.profileId != tv.profileId) {
+                        return Result.failure(TvRemoteHttpException(403, "profile_mismatch"))
+                    }
+                    val expectedProof = TvRemoteProtocol.pairingProof(
+                        userId = signedInUserId,
+                        profileId = tv.profileId,
+                        tvDeviceId = tv.deviceId,
+                        clientId = request.clientId,
+                        nonce = request.nonce,
+                    )
+                    if (request.proof != expectedProof) {
+                        return Result.failure(TvRemoteHttpException(403, "identity_mismatch"))
+                    }
+                    TvRemoteAuthMode.ACCOUNT
+                }
+                TvRemoteAuthMode.LAN -> {
+                    if (!tv.lanPairingAllowed) {
+                        return Result.failure(TvRemoteHttpException(403, TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED))
+                    }
+                    TvRemoteAuthMode.LAN
+                }
+                TvRemoteAuthMode.UNKNOWN -> {
+                    return Result.failure(TvRemoteHttpException(400, "unsupported_auth_mode"))
+                }
             }
             val token = "tok-${tv.deviceId}-${tv.pairAttempts}"
             tv.issuedToken = token
@@ -827,14 +982,17 @@ class TvRemoteRepositoryTest {
                 TvRemotePairResponse(
                     ok = true,
                     sessionToken = token,
+                    authMode = resolvedAuthMode,
                     tv = TvRemoteDeviceInfo(
                         protocolVersion = tv.protocolVersion,
                         deviceId = tv.deviceId,
                         deviceName = tv.deviceName,
                         appVersion = tv.appVersion,
-                        accountHash = TvRemoteProtocol.accountHash(tv.userId),
+                        accountHash = tv.accountHash,
                         profileId = tv.profileId,
                         profileName = tv.profileName,
+                        isSignedIn = tv.isSignedIn,
+                        lanPairingAllowed = tv.lanPairingAllowed,
                     ),
                     state = TvRemotePlaybackState(isPlaying = false, screen = TvRemoteScreen.HOME),
                 ),
@@ -864,9 +1022,11 @@ class TvRemoteRepositoryTest {
                         deviceId = tv.deviceId,
                         deviceName = tv.deviceName,
                         appVersion = tv.appVersion,
-                        accountHash = TvRemoteProtocol.accountHash(tv.userId),
+                        accountHash = tv.accountHash,
                         profileId = tv.profileId,
                         profileName = tv.profileName,
+                        isSignedIn = tv.isSignedIn,
+                        lanPairingAllowed = tv.lanPairingAllowed,
                     ),
                     state = TvRemotePlaybackState(isPlaying = true, screen = TvRemoteScreen.PLAYER, activeTitle = "Demo"),
                 ),

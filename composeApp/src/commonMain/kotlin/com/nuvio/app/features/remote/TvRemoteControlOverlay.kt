@@ -168,6 +168,7 @@ internal fun TvRemoteControlOverlay(
     hazeState: HazeState? = null,
     controller: TvRemoteSessionController = LocalTvRemoteController.current,
     onBrowseSourcesForCurrentTvMedia: ((TvRemotePlaybackState) -> Unit)? = null,
+    onOpenLinkTvUrl: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val connectionState by controller.state.collectAsStateWithLifecycle()
@@ -226,6 +227,7 @@ internal fun TvRemoteControlOverlay(
         onOpenTvPanel = { controller.openTvPanel(it) },
         onActivateProfile = { controller.activateProfile(it) },
         onBrowseSourcesOnPhone = onBrowseSourcesForCurrentTvMedia,
+        onOpenLinkTvUrl = onOpenLinkTvUrl,
         onRefreshState = { controller.refreshState() },
         onDisconnect = { controller.disconnect() },
         onReconnect = { controller.reconnectNow() },
@@ -271,6 +273,7 @@ internal fun TvRemoteControlOverlayContent(
     onOpenTvPanel: suspend (TvRemotePanel) -> Result<TvRemoteCommandResponse> = { Result.failure(UnsupportedOperationException()) },
     onActivateProfile: suspend (Int?) -> Result<TvRemoteCommandResponse> = { Result.failure(UnsupportedOperationException()) },
     onBrowseSourcesOnPhone: ((TvRemotePlaybackState) -> Unit)? = null,
+    onOpenLinkTvUrl: (() -> Unit)? = null,
     preferredSubtitleLanguageCodes: List<String> = emptyList(),
     profiles: List<NuvioProfile> = emptyList(),
     avatars: List<AvatarCatalogItem> = emptyList(),
@@ -356,6 +359,7 @@ internal fun TvRemoteControlOverlayContent(
                         onOpenTvPanel = onOpenTvPanel,
                         onActivateProfile = onActivateProfile,
                         onBrowseSourcesOnPhone = onBrowseSourcesOnPhone,
+                        onOpenLinkTvUrl = onOpenLinkTvUrl,
                         onRefreshState = onRefreshState,
                         onDisconnect = onDisconnect,
                         onClose = onCloseSheet,
@@ -368,6 +372,8 @@ internal fun TvRemoteControlOverlayContent(
                     TvRemoteUnlinkedScreen(
                         discoveredDevices = connectionState.discoveredDevices,
                         activeProfileId = connectionState.activeProfileId,
+                        isMobileSignedIn = connectionState.isMobileSignedIn,
+                        mobileAccountHash = connectionState.mobileAccountHash,
                         isConnecting = connectionState.isSendingCommand,
                         lastSummary = connectionState.lastCommandSummary,
                         lastError = connectionState.lastError,
@@ -602,6 +608,8 @@ private fun RemoteErrorBanner(error: String) {
 private fun TvRemoteUnlinkedScreen(
     discoveredDevices: List<DiscoveredTvDevice>,
     activeProfileId: Int?,
+    isMobileSignedIn: Boolean,
+    mobileAccountHash: String,
     isConnecting: Boolean,
     lastSummary: String?,
     lastError: String?,
@@ -670,7 +678,7 @@ private fun TvRemoteUnlinkedScreen(
             ) {
                 if (discoveredDevices.isEmpty()) {
                     Text(
-                        text = "No Nuvio TV devices found right now. Make sure Nuvio is open on your TV with the same account.",
+                        text = "No Nuvio TV devices found right now. Make sure Nuvio is open on your TV on the same Wi-Fi.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.colors.textMuted,
                     )
@@ -686,12 +694,30 @@ private fun TvRemoteUnlinkedScreen(
                         if (index > 0) {
                             NuvioBottomSheetDivider()
                         }
+                        val sameAccount = isMobileSignedIn &&
+                            device.accountHash.isNotBlank() &&
+                            device.accountHash.equals(mobileAccountHash, ignoreCase = true)
                         val profileLabel = device.profileName.ifBlank {
-                            device.profileId?.let { "Profile #$it" }.orEmpty()
+                            if (device.isSignedIn) device.profileId?.let { "Profile #$it" }.orEmpty() else ""
                         }
-                        val isDifferentProfile = activeProfileId != null &&
+                        val isDifferentProfile = sameAccount &&
+                            activeProfileId != null &&
                             device.profileId != null &&
                             device.profileId != activeProfileId
+                        val statusText = when {
+                            sameAccount && isDifferentProfile && profileLabel.isNotBlank() ->
+                                "$profileLabel · Different profile"
+                            sameAccount && profileLabel.isNotBlank() ->
+                                profileLabel
+                            !device.isSignedIn ->
+                                "Not signed in · Guest cast"
+                            isMobileSignedIn ->
+                                "Different account · Guest cast"
+                            profileLabel.isNotBlank() ->
+                                "$profileLabel · Guest cast"
+                            else ->
+                                "Guest cast"
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -725,11 +751,11 @@ private fun TvRemoteUnlinkedScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (profileLabel.isNotBlank()) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(NuvioTokens.Space.s6),
-                                    ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(NuvioTokens.Space.s6),
+                                ) {
+                                    if (sameAccount && profileLabel.isNotBlank()) {
                                         ProfileAvatarBadge(
                                             profileId = device.profileId,
                                             profileName = profileLabel,
@@ -737,18 +763,14 @@ private fun TvRemoteUnlinkedScreen(
                                             avatars = avatars,
                                             size = 16.dp,
                                         )
-                                        Text(
-                                            text = if (isDifferentProfile) {
-                                                "$profileLabel · Different profile"
-                                            } else {
-                                                profileLabel
-                                            },
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = tokens.colors.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
                                     }
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = tokens.colors.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                             Spacer(Modifier.width(NuvioTokens.Space.s10))
@@ -831,6 +853,7 @@ internal fun TvRemoteSheetBody(
     onOpenTvPanel: suspend (TvRemotePanel) -> Result<TvRemoteCommandResponse> = { Result.failure(UnsupportedOperationException()) },
     onActivateProfile: suspend (Int?) -> Result<TvRemoteCommandResponse> = { Result.failure(UnsupportedOperationException()) },
     onBrowseSourcesOnPhone: ((TvRemotePlaybackState) -> Unit)? = null,
+    onOpenLinkTvUrl: (() -> Unit)? = null,
     preferredSubtitleLanguageCodes: List<String> = emptyList(),
     profiles: List<NuvioProfile> = emptyList(),
     avatars: List<AvatarCatalogItem> = emptyList(),
@@ -933,6 +956,8 @@ internal fun TvRemoteSheetBody(
             deviceName = paired.deviceName,
             profileId = paired.profileId,
             profileName = paired.profileName,
+            authMode = paired.authMode,
+            tvIsSignedIn = paired.tvIsSignedIn,
             isConnectionStale = connectionState.isConnectionStale,
             showRefreshButton = connectionState.isConnectionStale || connectionState.lastError != null,
             profiles = profiles,
@@ -949,11 +974,21 @@ internal fun TvRemoteSheetBody(
             onToggleRouteToTv = onToggleRouteToTv,
         )
 
+        // 2b. Subtle guest / cross-account sync notice (with quick nuvio.tv/link shortcut when TV is signed out)
+        if (paired.authMode == TvRemoteAuthMode.LAN) {
+            TvRemoteAccountSyncNoticeCard(
+                isMobileSignedIn = connectionState.isMobileSignedIn,
+                tvIsSignedIn = paired.tvIsSignedIn,
+                onOpenLinkTvUrl = onOpenLinkTvUrl,
+            )
+        }
+
         // 3. Now Playing & Playback Transport Card
         NowPlayingTransportCard(
             deviceName = paired.deviceName,
             mobileProfileId = connectionState.activeProfileId,
             mobileProfileName = mobileProfileName,
+            canActivateProfileRemotely = paired.authMode == TvRemoteAuthMode.ACCOUNT,
             state = tvState,
             onActivateProfile = remember(haptic, runAction) {
                 { profileId ->
@@ -1252,6 +1287,8 @@ private fun ConnectedTvHeader(
     deviceName: String,
     profileId: Int,
     profileName: String,
+    authMode: TvRemoteAuthMode,
+    tvIsSignedIn: Boolean,
     isConnectionStale: Boolean,
     showRefreshButton: Boolean,
     profiles: List<NuvioProfile>,
@@ -1301,7 +1338,14 @@ private fun ConnectedTvHeader(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val profileLabel = profileName.takeIf { it.isNotBlank() } ?: "Profile #$profileId"
+            val profileLabel = when {
+                !tvIsSignedIn -> "Guest TV"
+                authMode == TvRemoteAuthMode.LAN -> {
+                    val base = profileName.takeIf { it.isNotBlank() } ?: "Profile #$profileId"
+                    "$base · Guest cast"
+                }
+                else -> profileName.takeIf { it.isNotBlank() } ?: "Profile #$profileId"
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(NuvioTokens.Space.s6),
@@ -1312,13 +1356,15 @@ private fun ConnectedTvHeader(
                         .clip(CircleShape)
                         .background(if (isConnectionStale) tokens.colors.danger else ConnectedGreen),
                 )
-                ProfileAvatarBadge(
-                    profileId = profileId,
-                    profileName = profileLabel,
-                    profiles = profiles,
-                    avatars = avatars,
-                    size = 16.dp,
-                )
+                if (authMode == TvRemoteAuthMode.ACCOUNT) {
+                    ProfileAvatarBadge(
+                        profileId = profileId,
+                        profileName = profileLabel,
+                        profiles = profiles,
+                        avatars = avatars,
+                        size = 16.dp,
+                    )
+                }
                 Text(
                     text = profileLabel,
                     style = MaterialTheme.typography.bodyMedium,
@@ -1363,6 +1409,71 @@ private fun AutoCastToggleCard(
             isTablet = false,
             onCheckedChange = onToggleRouteToTv,
         )
+    }
+}
+
+@Composable
+private fun TvRemoteAccountSyncNoticeCard(
+    isMobileSignedIn: Boolean,
+    tvIsSignedIn: Boolean,
+    onOpenLinkTvUrl: (() -> Unit)?,
+) {
+    val tokens = MaterialTheme.nuvio
+    val message = when {
+        isMobileSignedIn && !tvIsSignedIn ->
+            "TV is not signed in — watch progress won't sync."
+        isMobileSignedIn && tvIsSignedIn ->
+            "TV is using a different account — watch progress won't sync to your account."
+        !isMobileSignedIn && tvIsSignedIn ->
+            "Connected as guest — controls this TV's active session."
+        else ->
+            "Guest LAN session — direct streams play on TV without signing in."
+    }
+    val showSignInAction = isMobileSignedIn && !tvIsSignedIn && onOpenLinkTvUrl != null
+
+    Surface(
+        shape = tokens.shapes.compactCard,
+        color = tokens.colors.surfaceCard,
+        border = BorderStroke(tokens.borders.thin, tokens.colors.borderDefault),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NuvioTokens.Space.s10),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = NuvioTokens.Space.s14, vertical = NuvioTokens.Space.s10),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Info,
+                contentDescription = null,
+                tint = tokens.colors.textMuted,
+                modifier = Modifier.size(tokens.icons.sm),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.colors.textMuted,
+                modifier = Modifier.weight(1f),
+            )
+            if (showSignInAction) {
+                Surface(
+                    onClick = onOpenLinkTvUrl,
+                    shape = tokens.shapes.button,
+                    color = tokens.colors.accent.copy(alpha = tokens.opacity.pressed),
+                ) {
+                    Text(
+                        text = "Sign in TV",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.colors.accent,
+                        modifier = Modifier.padding(
+                            horizontal = NuvioTokens.Space.s10,
+                            vertical = NuvioTokens.Space.s6,
+                        ),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1784,6 +1895,7 @@ private fun NowPlayingTransportCard(
     deviceName: String,
     mobileProfileId: Int?,
     mobileProfileName: String?,
+    canActivateProfileRemotely: Boolean,
     state: TvRemotePlaybackState,
     onActivateProfile: (Int?) -> Unit,
     onPlayPause: () -> Unit,
@@ -1826,15 +1938,21 @@ private fun NowPlayingTransportCard(
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    text = "Play any movie or episode to open your profile on TV automatically, or continue now.",
+                    text = if (canActivateProfileRemotely) {
+                        "Play any movie or episode to open your profile on TV automatically, or continue now."
+                    } else {
+                        "Pick a profile on your TV to start casting."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.colors.textMuted,
                     textAlign = TextAlign.Center,
                 )
-                NuvioPrimaryButton(
-                    text = mobileProfileName?.let { "Continue as $it on TV" } ?: "Continue with my profile on TV",
-                    onClick = { onActivateProfile(mobileProfileId) },
-                )
+                if (canActivateProfileRemotely) {
+                    NuvioPrimaryButton(
+                        text = mobileProfileName?.let { "Continue as $it on TV" } ?: "Continue with my profile on TV",
+                        onClick = { onActivateProfile(mobileProfileId) },
+                    )
+                }
             }
         } else if (!isPlayerActive) {
             Column(
@@ -2750,12 +2868,16 @@ private fun formatAbsSeconds(offsetMs: Int): String {
     }
 }
 
-private fun friendlyRemoteError(code: String?): String = when (code) {
+internal fun friendlyRemoteError(code: String?): String = when (code) {
     "tv_profile_not_selected" -> "Select a profile on your TV first"
     TvRemoteProtocol.ERROR_NO_ACTIVE_PLAYER -> "Start playback on TV first"
     "subtitle_not_found" -> "That subtitle is no longer available on TV"
     "episode_not_found" -> "That episode is not loaded on TV yet"
     "unauthorized" -> "TV session expired — reconnecting…"
+    TvRemoteProtocol.ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT ->
+        "Pick a profile on your TV first (profile switching requires the same Nuvio account)"
+    TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED ->
+        "Guest LAN casting is disabled on this TV"
     TvRemoteProtocol.ERROR_UNSUPPORTED_PROTOCOL -> "Update Nuvio Mobile and Nuvio TV to compatible versions"
     TvRemoteProtocol.ERROR_UNSUPPORTED_COMMAND,
     "unknown_command",
