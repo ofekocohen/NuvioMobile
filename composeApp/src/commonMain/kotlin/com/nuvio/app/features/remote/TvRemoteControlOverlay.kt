@@ -2878,6 +2878,8 @@ internal fun friendlyRemoteError(code: String?): String = when (code) {
         "Pick a profile on your TV first (profile switching requires the same Nuvio account)"
     TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED ->
         "Guest LAN casting is disabled on this TV"
+    TvRemoteProtocol.ERROR_PROFILE_LOCKED ->
+        "That profile is PIN-locked — unlock it on your TV first"
     TvRemoteProtocol.ERROR_UNSUPPORTED_PROTOCOL -> "Update Nuvio Mobile and Nuvio TV to compatible versions"
     TvRemoteProtocol.ERROR_UNSUPPORTED_COMMAND,
     "unknown_command",
